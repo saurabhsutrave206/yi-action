@@ -2,12 +2,20 @@ package com.example.yiconnect
 
 import android.app.*
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
+import android.content.ContentValues
+import android.provider.MediaStore
 import android.os.Environment
 import android.view.*
+import android.widget.SeekBar
 import android.widget.*
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -21,6 +29,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.InetSocketAddress
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -554,16 +564,207 @@ class MainActivity : Activity() {
             box.addView(image, LinearLayout.LayoutParams(-1, dp(280)))
             image.load(item.url) { crossfade(true) }
         }
-        val dialog = AlertDialog.Builder(this).setView(box)
-            .setPositiveButton("DOWNLOAD TO PHONE", null).setNegativeButton("CLOSE", null).create()
+        val builder = AlertDialog.Builder(this).setView(box)
+            .setPositiveButton("DOWNLOAD ORIGINAL", null).setNegativeButton("CLOSE", null)
+        if (!item.video) builder.setNeutralButton("EDIT FILTER", null)
+        val dialog = builder.create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 download(item)
-                Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Original download started", Toast.LENGTH_SHORT).show()
+            }
+            if (!item.video) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                dialog.dismiss()
+                openPhotoEditor(item)
             }
         }
         dialog.setOnDismissListener { mediaPlayer?.release() }
         dialog.show()
+    }
+
+
+    private val filterNames = listOf("Natural", "Warm", "Vintage", "Cinematic Teal", "Monochrome", "Moody")
+
+    private fun openPhotoEditor(item: CameraMedia) {
+        log("Loading original photo for editing…")
+        worker.execute {
+            try {
+                val connection = (URL(item.url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10000
+                    readTimeout = 20000
+                    instanceFollowRedirects = true
+                }
+                val original = connection.inputStream.use { BitmapFactory.decodeStream(it) }
+                    ?: error("Could not decode camera photo")
+                connection.disconnect()
+                runOnUiThread {
+                    showPhotoEditor(item, original)
+                }
+            } catch (e: Exception) {
+                log("Photo editor load failed: " + e.message)
+                runOnUiThread { Toast.makeText(this, "Could not load photo for editing", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun showPhotoEditor(item: CameraMedia, original: Bitmap) {
+        var selected = "Natural"
+        var intensity = 70
+        val previewBitmap = scaledForPreview(original, 1500)
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            setImageBitmap(previewBitmap)
+        }
+        val title = label("PHOTO FILTERS", 16f)
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, filterNames)
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    selected = filterNames[position]
+                    renderPhotoPreview(previewBitmap, image, selected, intensity)
+                }
+            }
+        }
+        val strengthLabel = label("Filter strength: 70%", 12f, muted)
+        val strength = SeekBar(this).apply {
+            max = 100
+            progress = intensity
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    intensity = progress
+                    strengthLabel.text = "Filter strength: $progress%"
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    renderPhotoPreview(previewBitmap, image, selected, intensity)
+                }
+            })
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(4))
+            addView(title)
+            addView(image, LinearLayout.LayoutParams(-1, dp(280)))
+            addView(label("LOOK", 11f, accent))
+            addView(spinner)
+            addView(strengthLabel)
+            addView(strength)
+            addView(label("Original camera file stays unchanged. Export creates a separate JPEG.", 10f, muted))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(item.name).setView(content)
+            .setPositiveButton("EXPORT FILTERED COPY", null).setNegativeButton("CANCEL", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val chosen = selected
+                val amount = intensity
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).text = "EXPORTING…"
+                worker.execute {
+                    try {
+                        val output = applyPhotoFilter(original, chosen, amount)
+                        val uri = saveFilteredPhoto(item.name, output, chosen)
+                        runOnUiThread {
+                            Toast.makeText(this, "Filtered copy saved to Pictures / YI Connect", Toast.LENGTH_LONG).show()
+                            dialog.dismiss()
+                        }
+                        log("Filtered photo exported: " + uri)
+                    } catch (e: Exception) {
+                        log("Photo export failed: " + e.message)
+                        runOnUiThread {
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).text = "EXPORT FILTERED COPY"
+                            Toast.makeText(this, "Export failed: " + e.message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+        renderPhotoPreview(previewBitmap, image, selected, intensity)
+    }
+
+    private fun scaledForPreview(source: Bitmap, maxWidth: Int): Bitmap {
+        if (source.width <= maxWidth) return source
+        val h = (source.height.toFloat() * maxWidth / source.width).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, maxWidth, h, true)
+    }
+
+    private fun renderPhotoPreview(source: Bitmap, target: ImageView, preset: String, amount: Int) {
+        worker.execute {
+            val result = applyPhotoFilter(source, preset, amount)
+            runOnUiThread { if (!isFinishing) target.setImageBitmap(result) }
+        }
+    }
+
+    private fun applyPhotoFilter(source: Bitmap, preset: String, amount: Int): Bitmap {
+        val t = (amount.coerceIn(0, 100) / 100f)
+        val saturation = when (preset) {
+            "Monochrome" -> 0f
+            "Vintage" -> 0.72f
+            "Cinematic Teal" -> 0.82f
+            "Moody" -> 0.68f
+            else -> 1f
+        }
+        val contrast = when (preset) {
+            "Vintage" -> 0.94f
+            "Cinematic Teal" -> 1.08f
+            "Moody" -> 1.14f
+            else -> 1f
+        }
+        val warmth = when (preset) {
+            "Warm" -> 0.12f
+            "Vintage" -> 0.16f
+            "Cinematic Teal" -> -0.08f
+            "Moody" -> -0.06f
+            else -> 0f
+        } * t
+        val sat = 1f + (saturation - 1f) * t
+        val c = 1f + (contrast - 1f) * t
+        val translate = 128f * (1f - c)
+        val matrix = ColorMatrix().apply { setSaturation(sat) }
+        val tone = ColorMatrix(floatArrayOf(
+            c, 0f, 0f, 0f, translate + 18f * warmth,
+            0f, c, 0f, 0f, translate + 4f * warmth,
+            0f, 0f, c, 0f, translate - 18f * warmth,
+            0f, 0f, 0f, 1f, 0f
+        ))
+        matrix.postConcat(tone)
+        val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        Canvas(output).drawBitmap(source, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(matrix)
+        })
+        return output
+    }
+
+    private fun saveFilteredPhoto(originalName: String, bitmap: Bitmap, preset: String): Uri {
+        val base = originalName.substringBeforeLast('.', originalName)
+        val safePreset = preset.lowercase(Locale.US).replace(' ', '_')
+        val filename = base + "_yi_" + safePreset + "_" + System.currentTimeMillis() + ".jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/YI Connect")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not create output image")
+        try {
+            contentResolver.openOutputStream(uri)?.use { stream ->
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, stream)) error("JPEG encoding failed")
+            } ?: error("Could not open output image")
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                contentResolver.update(uri, done, null, null)
+            }
+            return uri
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
     }
 
     private fun download(item: CameraMedia) {
