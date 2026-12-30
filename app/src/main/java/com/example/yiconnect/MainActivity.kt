@@ -54,7 +54,8 @@ class MainActivity : Activity() {
     private lateinit var recButton: Button
     private lateinit var adapter: MediaAdapter
     private val config = linkedMapOf<String, String>()
-    private var recording = false
+    @Volatile private var recording = false
+    @Volatile private var cameraConnected = false
     private var tab = "PHOTO"
 
     private val bg = Color.rgb(13, 17, 23)
@@ -114,7 +115,7 @@ class MainActivity : Activity() {
         listOf("PHOTO", "VIDEO", "GALLERY", "SETTINGS").forEach { name ->
             tabs.addView(makeButton(name).apply {
                 textSize = 10f
-                setOnClickListener { showTab(name) }
+                setOnClickListener { showTab(name); if (name == "PHOTO" || name == "VIDEO") switchCameraMode(name) }
             }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { if (name != "PHOTO") marginStart = dp(4) })
         }
         root.addView(tabs)
@@ -175,7 +176,23 @@ class MainActivity : Activity() {
     private fun showMode(mode: String) {
         val col = column()
         col.addView(label(if (mode == "PHOTO") "PHOTO MODE" else "VIDEO MODE", 17f))
-        col.addView(label("Live preview • Settings are discovered from the connected camera", 11f, muted))
+        col.addView(label("Live preview • Camera settings are listed below", 11f, muted))
+        // Keep the shutter/record control above the long, camera-discovered settings list.
+        if (mode == "PHOTO") {
+            col.addView(makeButton("●   CAPTURE PHOTO", accent, Color.BLACK).apply {
+                textSize = 17f
+                setOnClickListener { capturePhoto() }
+            }, LinearLayout.LayoutParams(-1, dp(72)).apply { topMargin = dp(10) })
+            col.addView(label("Saved to the camera microSD card.", 11f, muted))
+        } else {
+            recButton = makeButton(if (recording) "■   STOP RECORDING" else "●   START RECORDING",
+                if (recording) red else Color.rgb(100, 35, 45), white).apply {
+                textSize = 16f
+                setOnClickListener { if (recording) stopRecording() else startRecording() }
+            }
+            col.addView(recButton, LinearLayout.LayoutParams(-1, dp(70)).apply { topMargin = dp(10) })
+            col.addView(label("Video is saved to the camera microSD card.", 11f, muted))
+        }
         val groups = if (mode == "PHOTO") listOf("PHOTO", "EXPOSURE", "IMAGE", "OTHER")
                      else listOf("VIDEO", "EXPOSURE", "IMAGE", "OTHER")
         groups.forEach { group ->
@@ -186,21 +203,6 @@ class MainActivity : Activity() {
                 })
                 addSettingRows(col, keys)
             }
-        }
-        if (mode == "PHOTO") {
-            col.addView(makeButton("●   CAPTURE PHOTO", accent, Color.BLACK).apply {
-                textSize = 17f
-                setOnClickListener { capturePhoto() }
-            }, LinearLayout.LayoutParams(-1, dp(72)).apply { topMargin = dp(12) })
-            col.addView(label("The photo is saved to the camera microSD card.", 11f, muted))
-        } else {
-            recButton = makeButton(if (recording) "■   STOP RECORDING" else "●   START RECORDING",
-                if (recording) red else Color.rgb(100, 35, 45), white).apply {
-                textSize = 16f
-                setOnClickListener { if (recording) stopRecording() else startRecording() }
-            }
-            col.addView(recButton, LinearLayout.LayoutParams(-1, dp(70)).apply { topMargin = dp(12) })
-            col.addView(label("Video is saved to the camera microSD card.", 11f, muted))
         }
     }
 
@@ -249,14 +251,33 @@ class MainActivity : Activity() {
         if (config.isEmpty()) col.addView(label("Connect to camera, then refresh settings.", 12f, muted))
     }
 
+    private fun switchCameraMode(targetTab: String) {
+        if (!cameraConnected) return
+        worker.execute {
+            try {
+                if (recording) {
+                    runOnUiThread { Toast.makeText(this, "Stop recording before changing camera mode.", Toast.LENGTH_SHORT).show() }
+                    return@execute
+                }
+                val targetMode = if (targetTab == "PHOTO") "capture" else "record"
+                setMode(targetMode, session())
+                log("Camera mode switched to " + targetMode)
+            } catch (e: Exception) {
+                log("Mode switch failed: " + e.message)
+                setStatus("MODE SWITCH FAILED")
+            }
+        }
+    }
+
     private fun connectCamera() {
         worker.execute {
             try {
                 setStatus("CONNECTING…")
                 val s = session()
-                setMode("record", s)
+                setMode(if (tab == "PHOTO") "capture" else "record", s)
                 val ack = command(s, JSONObject().put("msg_id", 259).put("param", "none_force"), 259)
                 if (ack.optInt("rval", -1) != 0) error("Viewfinder rejected: " + ack)
+                cameraConnected = true
                 setStatus("CONNECTED • LIVE VIEW")
                 log("Live view command accepted.")
                 runOnUiThread { startPreview() }
@@ -787,6 +808,7 @@ class MainActivity : Activity() {
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         token = null
+        cameraConnected = false
     }
 
     override fun onStop() {
