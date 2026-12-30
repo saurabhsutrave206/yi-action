@@ -25,6 +25,9 @@ import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.load
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.request.CachePolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -41,6 +44,17 @@ data class CameraMedia(val name: String, val url: String, val video: Boolean)
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
+    // Keep slow HTTP media work away from the camera-control socket queue.
+    private val mediaExecutor = Executors.newFixedThreadPool(3)
+    private val imageLoader by lazy {
+        ImageLoader.Builder(this)
+            .diskCache { DiskCache.Builder().directory(cacheDir.resolve("yi_media_cache")).maxSizePercent(0.03).build() }
+            .build()
+    }
+    @Volatile private var editorConnection: HttpURLConnection? = null
+    @Volatile private var editorLoadTask: java.util.concurrent.Future<*>? = null
+    private var editorProgressDialog: ProgressDialog? = null
+    @Volatile private var editorLoadToken = 0
     private val host = "192.168.42.1"
     private var socket: Socket? = null
     private var token: Int? = null
@@ -536,7 +550,7 @@ class MainActivity : Activity() {
 
     private fun scanGallery() {
         log("Scanning camera media folders…")
-        worker.execute {
+        mediaExecutor.execute {
             val files = linkedMapOf<String, CameraMedia>()
             val queue = ArrayDeque<Pair<String, Int>>()
             val seen = hashSetOf<String>()
@@ -616,7 +630,13 @@ class MainActivity : Activity() {
         } else {
             val image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
             box.addView(image, LinearLayout.LayoutParams(-1, dp(280)))
-            image.load(item.url) { crossfade(true) }
+            image.load(item.url, imageLoader) {
+                size(360, 260)
+                precision(coil.size.Precision.INEXACT)
+                crossfade(false)
+                memoryCacheKey(item.url)
+                diskCachePolicy(CachePolicy.ENABLED)
+            }
         }
         val builder = AlertDialog.Builder(this).setView(box)
             .setPositiveButton("DOWNLOAD ORIGINAL", null).setNegativeButton("CLOSE", null)
@@ -640,23 +660,73 @@ class MainActivity : Activity() {
     private val filterNames = listOf("Natural", "Warm", "Vintage", "Cinematic Teal", "Monochrome", "Moody")
 
     private fun openPhotoEditor(item: CameraMedia) {
+        val loadId = ++editorLoadToken
+        editorConnection?.disconnect()
+        editorLoadTask?.cancel(true)
         log("Loading original photo for editing…")
-        worker.execute {
+
+        val progress = ProgressDialog(this).apply {
+            setTitle("Opening photo")
+            setMessage("Loading the original from your YI camera…")
+            setCancelable(false)
+            setButton(ProgressDialog.BUTTON_NEGATIVE, "Cancel") { dialog, _ ->
+                editorLoadToken++
+                editorConnection?.disconnect()
+                editorLoadTask?.cancel(true)
+                editorConnection = null
+                log("Photo loading cancelled.")
+                dialog.dismiss()
+            }
+            show()
+        }
+        editorProgressDialog?.dismiss()
+        editorProgressDialog = progress
+
+        editorLoadTask = mediaExecutor.submit {
+            var connection: HttpURLConnection? = null
             try {
-                val connection = (URL(item.url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 20000
+                connection = (URL(item.url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 15000
                     instanceFollowRedirects = true
+                    useCaches = true
+                    setRequestProperty("Accept", "image/jpeg,image/*")
                 }
-                val original = connection.inputStream.use { BitmapFactory.decodeStream(it) }
-                    ?: error("Could not decode camera photo")
-                connection.disconnect()
+                editorConnection = connection
+                val code = connection.responseCode
+                if (code !in 200..299) error("Camera returned HTTP $code")
+                val mime = connection.contentType ?: ""
+                if (mime.isNotBlank() && !mime.lowercase(Locale.US).startsWith("image/")) {
+                    error("Camera returned an unexpected file type: $mime")
+                }
+                val original = connection.inputStream.use { input ->
+                    BitmapFactory.decodeStream(input)
+                } ?: error("Camera photo could not be decoded")
+                if (loadId != editorLoadToken || Thread.currentThread().isInterrupted) {
+                    original.recycle()
+                    return@submit
+                }
                 runOnUiThread {
+                    if (loadId != editorLoadToken || isFinishing) {
+                        original.recycle()
+                        return@runOnUiThread
+                    }
+                    if (editorProgressDialog === progress) editorProgressDialog = null
+                    progress.dismiss()
                     showPhotoEditor(item, original)
                 }
             } catch (e: Exception) {
-                log("Photo editor load failed: " + e.message)
-                runOnUiThread { Toast.makeText(this, "Could not load photo for editing", Toast.LENGTH_LONG).show() }
+                if (loadId == editorLoadToken && !Thread.currentThread().isInterrupted) {
+                    log("Photo editor load failed: " + (e.message ?: e.javaClass.simpleName))
+                    runOnUiThread {
+                        if (editorProgressDialog === progress) editorProgressDialog = null
+                        progress.dismiss()
+                        Toast.makeText(this, "Photo load failed: " + (e.message ?: "Unknown error"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            } finally {
+                connection?.disconnect()
+                if (editorConnection === connection) editorConnection = null
             }
         }
     }
@@ -715,7 +785,7 @@ class MainActivity : Activity() {
                 val amount = intensity
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).text = "EXPORTING…"
-                worker.execute {
+                mediaExecutor.execute {
                     try {
                         val output = applyPhotoFilter(original, chosen, amount)
                         val uri = saveFilteredPhoto(item.name, output, chosen)
@@ -746,7 +816,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderPhotoPreview(source: Bitmap, target: ImageView, preset: String, amount: Int) {
-        worker.execute {
+        mediaExecutor.execute {
             val result = applyPhotoFilter(source, preset, amount)
             runOnUiThread { if (!isFinishing) target.setImageBitmap(result) }
         }
@@ -852,8 +922,13 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         try { preview.player = null } catch (_: Exception) {}
         player?.release()
+        editorLoadToken++
+        editorConnection?.disconnect()
+        editorLoadTask?.cancel(true)
+        editorProgressDialog?.dismiss()
         closeSocket()
         worker.shutdownNow()
+        mediaExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -901,22 +976,10 @@ class MainActivity : Activity() {
         fun submit(list: List<CameraMedia>) {
             items.clear()
             items.addAll(list)
+            // Do not fetch video frames over the camera Wi-Fi for every row.
+            // That serial network work made photo editing and gallery browsing stall.
+            posters.clear()
             notifyDataSetChanged()
-            list.filter { it.video }.take(20).forEach { item ->
-                if (posters.containsKey(item.url)) return@forEach
-                worker.execute {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(item.url, emptyMap())
-                        val bitmap = retriever.getFrameAtTime(1000000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        if (bitmap != null) {
-                            posters[item.url] = bitmap
-                            runOnUiThread { notifyDataSetChanged() }
-                        }
-                    } catch (_: Exception) {
-                    } finally { try { retriever.release() } catch (_: Exception) {} }
-                }
-            }
         }
     }
 }
