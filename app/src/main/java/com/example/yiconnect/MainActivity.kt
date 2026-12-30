@@ -39,6 +39,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class CameraMedia(val name: String, val url: String, val video: Boolean)
 
@@ -55,6 +56,7 @@ class MainActivity : Activity() {
     @Volatile private var editorLoadTask: java.util.concurrent.Future<*>? = null
     private var editorProgressDialog: ProgressDialog? = null
     @Volatile private var editorLoadToken = 0
+    private val galleryScanInProgress = AtomicBoolean(false)
     private val host = "192.168.42.1"
     private var socket: Socket? = null
     private var token: Int? = null
@@ -549,49 +551,91 @@ class MainActivity : Activity() {
     }
 
     private fun scanGallery() {
+        // Prevent refresh taps or tab re-entry from creating competing HTTP requests.
+        if (!galleryScanInProgress.compareAndSet(false, true)) {
+            log("Gallery refresh already in progress…")
+            return
+        }
         log("Scanning YI camera folder: DCIM/100MEDIA…")
         mediaExecutor.execute {
-            val files = linkedMapOf<String, CameraMedia>()
             val dir = "http://" + host + "/DCIM/100MEDIA/"
+            var lastError: String? = null
+            var finalFiles: List<CameraMedia>? = null
             try {
-                val response = Jsoup.connect(dir)
-                    .userAgent("Mozilla/5.0 YI-Connect")
-                    .timeout(12000)
-                    .followRedirects(true)
-                    .ignoreHttpErrors(true)
-                    .execute()
-                if (response.statusCode() !in 200..299) {
-                    error("YI DCIM/100MEDIA returned HTTP " + response.statusCode())
-                }
-                val doc = response.parse()
-                for (a in doc.select("a[href]")) {
-                    val raw = a.attr("href").trim()
-                    if (raw.isBlank() || raw == "../" || raw == "./" || raw.startsWith("?")) continue
-                    val url = a.absUrl("href").ifBlank {
-                        try { URL(URL(dir), raw).toString() } catch (_: Exception) { "" }
+                // Retry with a fresh, non-keep-alive HTTP connection. Some camera firmware
+                // leaves old HTTP sockets open but stops serving subsequent requests on them.
+                for (attempt in 1..3) {
+                    try {
+                        val response = Jsoup.connect(dir)
+                            .userAgent("Mozilla/5.0 YI-Connect")
+                            .header("Connection", "close")
+                            .header("Cache-Control", "no-cache")
+                            .header("Pragma", "no-cache")
+                            .timeout(15000)
+                            .followRedirects(true)
+                            .ignoreHttpErrors(true)
+                            .execute()
+                        if (response.statusCode() !in 200..299) {
+                            error("HTTP " + response.statusCode())
+                        }
+                        val doc = response.parse()
+                        val files = linkedMapOf<String, CameraMedia>()
+                        for (a in doc.select("a[href]")) {
+                            val raw = a.attr("href").trim()
+                            if (raw.isBlank() || raw == "../" || raw == "./" || raw.startsWith("?")) continue
+                            val url = a.absUrl("href").ifBlank {
+                                try { URL(URL(dir), raw).toString() } catch (_: Exception) { "" }
+                            }
+                            if (url.isBlank()) continue
+                            val path = Uri.parse(url).path ?: continue
+                            // Never include media outside the YI camera's 100MEDIA directory.
+                            if (!path.startsWith("/DCIM/100MEDIA/")) continue
+                            val name = path.substringAfterLast('/').ifBlank { a.text().trim() }
+                            if (name.isBlank() || name == ".." || name == ".") continue
+                            val lower = name.lowercase(Locale.US)
+                            val image = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+                            val video = lower.endsWith(".mp4") || lower.endsWith(".mov")
+                            if (image || video) files[url] = CameraMedia(name, url, video)
+                        }
+                        val result = files.values.sortedByDescending { it.name }
+                        if (result.isNotEmpty()) {
+                            finalFiles = result
+                            lastError = null
+                            log("Gallery connected • attempt " + attempt + " • " + result.size + " files")
+                            break
+                        }
+                        lastError = "Camera returned an empty 100MEDIA listing"
+                        log("Empty YI folder response • retry " + attempt + "/3")
+                    } catch (e: Exception) {
+                        lastError = e.message ?: e.javaClass.simpleName
+                        log("Gallery connection attempt " + attempt + "/3 failed: " + lastError)
                     }
-                    if (url.isBlank()) continue
-                    val path = Uri.parse(url).path ?: continue
-                    // Only accept media whose final URL remains inside this YI camera folder.
-                    if (!path.startsWith("/DCIM/100MEDIA/")) continue
-                    val name = path.substringAfterLast('/').ifBlank { a.text().trim() }
-                    if (name.isBlank() || name == ".." || name == ".") continue
-                    val lower = name.lowercase(Locale.US)
-                    val image = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
-                    val video = lower.endsWith(".mp4") || lower.endsWith(".mov")
-                    if (image || video) files[url] = CameraMedia(name, url, video)
+                    if (attempt < 3) Thread.sleep(700L * attempt)
                 }
-                val result = files.values.sortedByDescending { it.name }
+
                 runOnUiThread {
-                    adapter.submit(result)
-                    log(if (result.isEmpty()) "No media found in YI DCIM/100MEDIA." else "Found " + result.size + " YI media files.")
-                    if (result.isEmpty()) Toast.makeText(this, "No media found in DCIM/100MEDIA. Check the YI camera SD card.", Toast.LENGTH_LONG).show()
+                    val result = finalFiles
+                    if (result != null) {
+                        adapter.submit(result)
+                        log("Found " + result.size + " YI media files in DCIM/100MEDIA.")
+                    } else if (lastError == "Camera returned an empty 100MEDIA listing") {
+                        // Empty is only reported after three fresh successful HTTP requests.
+                        adapter.submit(emptyList())
+                        log("YI camera folder responded but contains no supported media files.")
+                        Toast.makeText(this, "No supported media found in YI DCIM/100MEDIA.", Toast.LENGTH_LONG).show()
+                    } else {
+                        // Preserve the last successful gallery contents on transient network failure.
+                        log("Gallery connection unavailable after 3 attempts: " + (lastError ?: "unknown error"))
+                        Toast.makeText(this, "Camera connection failed. Existing gallery items were kept; tap Refresh to retry.", Toast.LENGTH_LONG).show()
+                    }
                 }
             } catch (e: Exception) {
-                log("YI gallery scan failed: " + (e.message ?: e.javaClass.simpleName))
+                log("Gallery scan interrupted: " + (e.message ?: e.javaClass.simpleName))
                 runOnUiThread {
-                    Toast.makeText(this, "Could not read YI DCIM/100MEDIA: " + (e.message ?: "camera unavailable"), Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Gallery scan interrupted. Try Refresh again.", Toast.LENGTH_SHORT).show()
                 }
+            } finally {
+                galleryScanInProgress.set(false)
             }
         }
     }
