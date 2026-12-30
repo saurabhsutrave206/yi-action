@@ -86,6 +86,9 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        window.decorView.systemUiVisibility = 0
         buildUi()
         log("Ready. Connect your phone to the YI camera Wi-Fi.")
     }
@@ -94,16 +97,34 @@ class MainActivity : Activity() {
     private fun label(s: String, size: Float = 13f, color: Int = white) =
         TextView(this).apply { text = s; textSize = size; setTextColor(color) }
 
+    private fun rounded(color: Int, radius: Int = 12) =
+        android.graphics.drawable.GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
+        }
+
+    private val tabButtons = linkedMapOf<String, Button>()
+
     private fun makeButton(s: String, color: Int = panel, fg: Int = white) =
         Button(this).apply {
             text = s
             textSize = 11f
             isAllCaps = false
             setTextColor(fg)
-            setBackgroundColor(color)
+            background = rounded(color, 12)
+            stateListAnimator = null
             minHeight = dp(42)
-            setPadding(dp(5), 0, dp(5), 0)
+            setPadding(dp(9), 0, dp(9), 0)
         }
+
+    private fun updateTabSelection() {
+        tabButtons.forEach { (name, button) ->
+            val active = name == tab
+            button.background = rounded(if (active) accent else panel, 14)
+            button.setTextColor(if (active) Color.BLACK else muted)
+            button.alpha = if (active) 1f else 0.86f
+        }
+    }
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
@@ -127,12 +148,23 @@ class MainActivity : Activity() {
             setOnClickListener { connectCamera() }
         })
 
-        val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(7), 0, dp(7)) }
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        tabButtons.clear()
         listOf("PHOTO", "VIDEO", "GALLERY", "SETTINGS").forEach { name ->
-            tabs.addView(makeButton(name).apply {
+            val tabButton = makeButton(name).apply {
                 textSize = 10f
-                setOnClickListener { showTab(name); if (name == "PHOTO" || name == "VIDEO") switchCameraMode(name) }
-            }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { if (name != "PHOTO") marginStart = dp(4) })
+                setOnClickListener {
+                    showTab(name)
+                    if (name == "PHOTO" || name == "VIDEO") switchCameraMode(name)
+                }
+            }
+            tabButtons[name] = tabButton
+            tabs.addView(tabButton, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                if (name != "PHOTO") marginStart = dp(5)
+            })
         }
         root.addView(tabs)
         body = FrameLayout(this)
@@ -155,6 +187,7 @@ class MainActivity : Activity() {
 
     private fun showTab(name: String) {
         tab = name
+        updateTabSelection()
         body.removeAllViews()
         preview.visibility = if (name == "PHOTO" || name == "VIDEO") View.VISIBLE else View.GONE
         when (name) {
@@ -810,79 +843,161 @@ class MainActivity : Activity() {
     private fun showPhotoEditor(item: CameraMedia, original: Bitmap) {
         var selected = "Natural"
         var intensity = 70
-        val previewBitmap = scaledForPreview(original, 1500)
+        var rotation = 0
+        var exposure = 0f
+        var contrast = 1f
+        var saturation = 1f
+        var warmth = 0f
+        var tint = 0f
+        var renderVersion = 0
+        val basePreview = scaledForPreview(original, 1400)
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
-            setImageBitmap(previewBitmap)
+            setImageBitmap(basePreview)
         }
-        val title = label("PHOTO FILTERS", 16f)
+        val strengthLabel = label("Look strength  •  70%", 11f, muted)
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun refreshPreview() {
+            val version = ++renderVersion
+            val snapshotRotation = rotation
+            val snapshotPreset = selected
+            val snapshotIntensity = intensity
+            val adjustments = PhotoAdjustments(exposure, contrast, saturation, warmth, tint)
+            mediaExecutor.execute {
+                val rotated = rotateBitmap(basePreview, snapshotRotation)
+                val result = applyPhotoFilter(rotated, snapshotPreset, snapshotIntensity, adjustments)
+                if (rotated !== basePreview) rotated.recycle()
+                runOnUiThread {
+                    if (!isFinishing && version == renderVersion) image.setImageBitmap(result)
+                    else result.recycle()
+                }
+            }
+        }
+        fun addAdjustment(caption: String, min: Int, max: Int, initial: Int, valueText: (Int) -> String, update: (Int) -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val name = label(caption, 11f)
+            val value = label(valueText(initial), 11f, accent).apply { gravity = Gravity.END }
+            row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(value, LinearLayout.LayoutParams(dp(66), -2))
+            controls.addView(row)
+            val seek = SeekBar(this).apply {
+                this.max = max - min
+                progress = initial - min
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val v = progress + min
+                        value.text = valueText(v)
+                        update(v)
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) { refreshPreview() }
+                })
+            }
+            controls.addView(seek)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        content.addView(image, LinearLayout.LayoutParams(-1, dp(230)))
+        content.addView(label("LOOKS", 10f, accent))
         val spinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, filterNames)
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                     selected = filterNames[position]
-                    renderPhotoPreview(previewBitmap, image, selected, intensity)
+                    refreshPreview()
                 }
             }
         }
-        val strengthLabel = label("Filter strength: 70%", 12f, muted)
+        content.addView(spinner)
+        content.addView(strengthLabel)
         val strength = SeekBar(this).apply {
             max = 100
             progress = intensity
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     intensity = progress
-                    strengthLabel.text = "Filter strength: $progress%"
+                    strengthLabel.text = "Look strength  •  $progress%"
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    renderPhotoPreview(previewBitmap, image, selected, intensity)
-                }
+                override fun onStopTrackingTouch(seekBar: SeekBar?) { refreshPreview() }
             })
         }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(4))
-            addView(title)
-            addView(image, LinearLayout.LayoutParams(-1, dp(280)))
-            addView(label("LOOK", 11f, accent))
-            addView(spinner)
-            addView(strengthLabel)
-            addView(strength)
-            addView(label("Original camera file stays unchanged. Export creates a separate JPEG.", 10f, muted))
-        }
-        val dialog = AlertDialog.Builder(this).setTitle(item.name).setView(content)
-            .setPositiveButton("EXPORT FILTERED COPY", null).setNegativeButton("CANCEL", null).create()
+        content.addView(strength)
+        val rotateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        rotateRow.addView(makeButton("↶  ROTATE LEFT", panel, white).apply {
+            setOnClickListener { rotation = (rotation - 90 + 360) % 360; refreshPreview() }
+        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        rotateRow.addView(makeButton("ROTATE RIGHT  ↷", panel, white).apply {
+            setOnClickListener { rotation = (rotation + 90) % 360; refreshPreview() }
+        }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginStart = dp(8) })
+        content.addView(rotateRow)
+        content.addView(label("LIGHT & COLOUR", 10f, accent).apply { setPadding(0, dp(10), 0, dp(2)) })
+        addAdjustment("Exposure", -20, 20, 0, { String.format(Locale.US, "%+.1f", it / 10f) }) { exposure = it / 10f }
+        addAdjustment("Contrast", 50, 150, 100, { "${it}%" }) { contrast = it / 100f }
+        addAdjustment("Saturation", 0, 200, 100, { "${it}%" }) { saturation = it / 100f }
+        addAdjustment("Warmth", -100, 100, 0, { "${it}" }) { warmth = it / 100f }
+        addAdjustment("Tint", -100, 100, 0, { "${it}" }) { tint = it / 100f }
+        content.addView(label("Your original camera photo is never changed. Export saves a separate full-resolution JPEG.", 10f, muted)
+            .apply { setPadding(0, dp(8), 0, 0) })
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(content) }
+        val dialog = AlertDialog.Builder(this).setTitle(item.name).setView(scroll)
+            .setPositiveButton("EXPORT EDITED PHOTO", null).setNegativeButton("CLOSE", null).create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val chosen = selected
                 val amount = intensity
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).text = "EXPORTING…"
+                val angle = rotation
+                val adjustments = PhotoAdjustments(exposure, contrast, saturation, warmth, tint)
+                val exportButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                exportButton.isEnabled = false
+                exportButton.text = "EXPORTING…"
                 mediaExecutor.execute {
+                    var rotated: Bitmap? = null
+                    var output: Bitmap? = null
                     try {
-                        val output = applyPhotoFilter(original, chosen, amount)
-                        val uri = saveFilteredPhoto(item.name, output, chosen)
+                        rotated = rotateBitmap(original, angle)
+                        output = applyPhotoFilter(rotated, chosen, amount, adjustments)
+                        val uri = saveFilteredPhoto(item.name, output, chosen + "_edited")
                         runOnUiThread {
-                            Toast.makeText(this, "Filtered copy saved to Pictures / YI Connect", Toast.LENGTH_LONG).show()
-                            dialog.dismiss()
+                            if (!isFinishing) {
+                                Toast.makeText(this, "Edited photo saved to Pictures / YI Connect", Toast.LENGTH_LONG).show()
+                                dialog.dismiss()
+                            }
                         }
-                        log("Filtered photo exported: " + uri)
+                        log("Edited photo exported: " + uri)
                     } catch (e: Exception) {
                         log("Photo export failed: " + e.message)
                         runOnUiThread {
-                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
-                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).text = "EXPORT FILTERED COPY"
-                            Toast.makeText(this, "Export failed: " + e.message, Toast.LENGTH_LONG).show()
+                            if (!isFinishing) {
+                                exportButton.isEnabled = true
+                                exportButton.text = "EXPORT EDITED PHOTO"
+                                Toast.makeText(this, "Export failed: " + e.message, Toast.LENGTH_LONG).show()
+                            }
                         }
+                    } finally {
+                        output?.recycle()
+                        if (rotated !== original) rotated?.recycle()
                     }
                 }
             }
         }
+        dialog.setOnDismissListener { renderVersion++ }
         dialog.show()
-        renderPhotoPreview(previewBitmap, image, selected, intensity)
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), (resources.displayMetrics.heightPixels * 0.88f).toInt())
+        refreshPreview()
+    }
+
+    private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
+        if (degrees % 360 == 0) return source
+        val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
     private fun scaledForPreview(source: Bitmap, maxWidth: Int): Bitmap {
@@ -898,36 +1013,52 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyPhotoFilter(source: Bitmap, preset: String, amount: Int): Bitmap {
-        val t = (amount.coerceIn(0, 100) / 100f)
-        val saturation = when (preset) {
+    private data class PhotoAdjustments(
+        val exposure: Float = 0f,
+        val contrast: Float = 1f,
+        val saturation: Float = 1f,
+        val warmth: Float = 0f,
+        val tint: Float = 0f
+    )
+
+    private fun applyPhotoFilter(
+        source: Bitmap,
+        preset: String,
+        amount: Int,
+        adjustments: PhotoAdjustments = PhotoAdjustments()
+    ): Bitmap {
+        val t = amount.coerceIn(0, 100) / 100f
+        val presetSaturation = when (preset) {
             "Monochrome" -> 0f
             "Vintage" -> 0.72f
             "Cinematic Teal" -> 0.82f
             "Moody" -> 0.68f
             else -> 1f
         }
-        val contrast = when (preset) {
+        val presetContrast = when (preset) {
             "Vintage" -> 0.94f
             "Cinematic Teal" -> 1.08f
             "Moody" -> 1.14f
             else -> 1f
         }
-        val warmth = when (preset) {
+        val presetWarmth = when (preset) {
             "Warm" -> 0.12f
             "Vintage" -> 0.16f
             "Cinematic Teal" -> -0.08f
             "Moody" -> -0.06f
             else -> 0f
         } * t
-        val sat = 1f + (saturation - 1f) * t
-        val c = 1f + (contrast - 1f) * t
-        val translate = 128f * (1f - c)
-        val matrix = ColorMatrix().apply { setSaturation(sat) }
+        val sat = (1f + (presetSaturation - 1f) * t) * adjustments.saturation
+        val c = (1f + (presetContrast - 1f) * t) * adjustments.contrast
+        val brightness = (Math.pow(2.0, adjustments.exposure.toDouble()).toFloat() - 1f) * 128f
+        val warm = (presetWarmth + adjustments.warmth * 0.28f) * 255f
+        val greenMagenta = adjustments.tint * 34f
+        val translate = 128f * (1f - c) + brightness
+        val matrix = ColorMatrix().apply { setSaturation(sat.coerceIn(0f, 2.5f)) }
         val tone = ColorMatrix(floatArrayOf(
-            c, 0f, 0f, 0f, translate + 18f * warmth,
-            0f, c, 0f, 0f, translate + 4f * warmth,
-            0f, 0f, c, 0f, translate - 18f * warmth,
+            c, 0f, 0f, 0f, translate + warm - greenMagenta * 0.35f,
+            0f, c, 0f, 0f, translate + greenMagenta,
+            0f, 0f, c, 0f, translate - warm - greenMagenta * 0.35f,
             0f, 0f, 0f, 1f, 0f
         ))
         matrix.postConcat(tone)
