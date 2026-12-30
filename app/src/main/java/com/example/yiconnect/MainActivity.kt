@@ -308,56 +308,75 @@ class MainActivity : Activity() {
 
     private fun session(): Socket {
         val existing = socket
+        // isConnected remains true even after the remote camera has silently dropped
+        // the connection. Failed reads/writes below invalidate this cached session.
         if (existing != null && existing.isConnected && !existing.isClosed && token != null) return existing
         closeSocket()
         val s = Socket()
-        s.connect(InetSocketAddress(host, 7878), 6000)
-        s.soTimeout = 8000
-        s.keepAlive = true
-        send(s, JSONObject().put("msg_id", 257).put("token", 0))
-        val reply = receive(s, 257)
-        if (reply.optInt("rval", -1) != 0) error("Token request rejected: " + reply)
-        token = reply.optInt("param", -1)
-        if (token == -1) error("Camera did not return a token")
-        streamUrl = reply.optString("rtsp", "rtsp://" + host + ":554/live")
         socket = s
-        log("Authenticated " + reply.optString("model", "YI camera"))
-        return s
+        try {
+            s.connect(InetSocketAddress(host, 7878), 6000)
+            s.soTimeout = 8000
+            s.keepAlive = true
+            send(s, JSONObject().put("msg_id", 257).put("token", 0))
+            val reply = receive(s, 257)
+            if (reply.optInt("rval", -1) != 0) error("Token request rejected: " + reply)
+            val newToken = reply.optInt("param", -1)
+            if (newToken == -1) error("Camera did not return a token")
+            token = newToken
+            streamUrl = reply.optString("rtsp", "rtsp://" + host + ":554/live")
+            log("Authenticated " + reply.optString("model", "YI camera"))
+            return s
+        } catch (e: Exception) {
+            closeSocket(s)
+            throw e
+        }
     }
 
     private fun send(s: Socket, obj: JSONObject) {
-        s.getOutputStream().apply {
-            write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
-            flush()
+        try {
+            s.getOutputStream().apply {
+                write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
+                flush()
+            }
+            log("TX " + obj.toString())
+        } catch (e: Exception) {
+            closeSocket(s)
+            throw e
         }
-        log("TX " + obj.toString())
     }
 
     private fun readObject(s: Socket): JSONObject {
-        val input = s.getInputStream()
-        val out = StringBuilder()
-        var started = false
-        var depth = 0
-        var quote = false
-        var escape = false
-        while (true) {
-            val n = input.read()
-            if (n < 0) error("Camera closed control socket")
-            val c = n.toChar()
-            if (!started) {
-                if (c == '{') { started = true; depth = 1; out.append(c) }
-                continue
+        try {
+            val input = s.getInputStream()
+            val out = StringBuilder()
+            var started = false
+            var depth = 0
+            var quote = false
+            var escape = false
+            while (true) {
+                val n = input.read()
+                if (n < 0) error("Camera closed control socket")
+                val c = n.toChar()
+                if (!started) {
+                    if (c == '{') { started = true; depth = 1; out.append(c) }
+                    continue
+                }
+                out.append(c)
+                if (quote) {
+                    if (escape) escape = false else if (c == '\\') escape = true else if (c == '"') quote = false
+                    continue
+                }
+                when (c) {
+                    '"' -> quote = true
+                    '{' -> depth++
+                    '}' -> if (--depth == 0) return JSONObject(out.toString())
+                }
             }
-            out.append(c)
-            if (quote) {
-                if (escape) escape = false else if (c == '\\') escape = true else if (c == '"') quote = false
-                continue
-            }
-            when (c) {
-                '"' -> quote = true
-                '{' -> depth++
-                '}' -> if (--depth == 0) return JSONObject(out.toString())
-            }
+        } catch (e: Exception) {
+            // A timeout/EOF means this control session is no longer trustworthy.
+            closeSocket(s)
+            throw e
         }
     }
 
@@ -964,8 +983,14 @@ class MainActivity : Activity() {
     private fun pathUrl(path: String): String =
         "http://" + host + "/" + path.substringAfter("/tmp/fuse_d/").trimStart('/')
 
-    private fun closeSocket() {
-        try { socket?.close() } catch (_: Exception) {}
+    private fun closeSocket(expected: Socket? = null) {
+        // Do not let a late failure from an old socket tear down a newer session.
+        if (expected != null && socket !== expected) {
+            try { expected.close() } catch (_: Exception) {}
+            return
+        }
+        val current = socket
+        try { current?.close() } catch (_: Exception) {}
         socket = null
         token = null
         cameraConnected = false
