@@ -535,37 +535,70 @@ class MainActivity : Activity() {
     }
 
     private fun scanGallery() {
-        log("Scanning camera DCIM folder…")
+        log("Scanning camera media folders…")
         worker.execute {
+            val files = linkedMapOf<String, CameraMedia>()
+            val queue = ArrayDeque<Pair<String, Int>>()
+            val seen = hashSetOf<String>()
+            // YI firmware commonly stores captures directly under 100MEDIA.
+            listOf(
+                "http://" + host + "/DCIM/",
+                "http://" + host + "/DCIM/100MEDIA/",
+                "http://" + host + "/DCIM/100MEDIA"
+            ).forEach { queue.add(Pair(it, if (it.contains("100MEDIA")) 1 else 0)) }
             try {
-                val files = linkedMapOf<String, CameraMedia>()
-                val queue = ArrayDeque<Pair<String, Int>>()
-                val seen = hashSetOf<String>()
-                queue.add(Pair("http://" + host + "/DCIM/", 0))
-                while (queue.isNotEmpty() && seen.size < 70) {
-                    val pair = queue.removeFirst()
-                    val dir = pair.first
-                    val depth = pair.second
+                while (queue.isNotEmpty() && seen.size < 90) {
+                    val (dir, depth) = queue.removeFirst()
                     if (!seen.add(dir) || depth > 4) continue
-                    val doc = try { Jsoup.connect(dir).timeout(8000).get() } catch (_: Exception) { continue }
-                    for (a in doc.select("a[href]")) {
-                        val url = a.absUrl("href")
-                        val path = Uri.parse(url).path ?: ""
-                        val name = path.substringAfterLast('/')
-                        if (name.isBlank() || name == "..") continue
-                        val lower = name.lowercase(Locale.US)
-                        val image = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
-                        val video = lower.endsWith(".mp4") || lower.endsWith(".mov")
-                        if (image || video) files[url] = CameraMedia(name, url, video)
-                        else if (url.endsWith("/") && depth < 4 && path.contains("/DCIM/")) queue.add(Pair(url, depth + 1))
+                    try {
+                        val response = Jsoup.connect(dir)
+                            .userAgent("Mozilla/5.0 YI-Connect")
+                            .timeout(12000)
+                            .followRedirects(true)
+                            .ignoreHttpErrors(true)
+                            .execute()
+                        if (response.statusCode() !in 200..299) {
+                            log("Gallery folder HTTP " + response.statusCode() + ": " + dir)
+                            continue
+                        }
+                        val doc = response.parse()
+                        var links = 0
+                        for (a in doc.select("a[href]")) {
+                            val raw = a.attr("href").trim()
+                            if (raw.isBlank() || raw == "../" || raw == "./" || raw.startsWith("?")) continue
+                            val url = a.absUrl("href").ifBlank {
+                                try { URL(URL(dir), raw).toString() } catch (_: Exception) { "" }
+                            }
+                            if (url.isBlank()) continue
+                            val path = Uri.parse(url).path ?: continue
+                            val name = path.substringAfterLast('/').ifBlank { a.text().trim() }
+                            if (name.isBlank() || name == ".." || name == ".") continue
+                            val lower = name.lowercase(Locale.US)
+                            val image = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+                            val video = lower.endsWith(".mp4") || lower.endsWith(".mov")
+                            if (image || video) {
+                                files[url] = CameraMedia(name, url, video)
+                                links++
+                            } else if ((url.endsWith("/") || raw.endsWith("/")) &&
+                                depth < 4 && path.contains("/DCIM/")) {
+                                queue.add(Pair(if (url.endsWith("/")) url else "$url/", depth + 1))
+                            }
+                        }
+                        log("Scanned " + dir + " • media links: " + links)
+                    } catch (e: Exception) {
+                        log("Gallery folder failed " + dir + " • " + e.message)
                     }
                 }
                 val result = files.values.sortedByDescending { it.name }
                 runOnUiThread {
                     adapter.submit(result)
-                    log("Found " + result.size + " media files.")
+                    log(if (result.isEmpty()) "No media found. Check camera SD card and gallery folder logs." else "Found " + result.size + " media files.")
+                    if (result.isEmpty()) Toast.makeText(this, "No media found. Open LOG at the bottom for folder errors.", Toast.LENGTH_LONG).show()
                 }
-            } catch (e: Exception) { log("Gallery scan error: " + e.message) }
+            } catch (e: Exception) {
+                log("Gallery scan error: " + e.message)
+                runOnUiThread { Toast.makeText(this, "Gallery scan failed: " + e.message, Toast.LENGTH_LONG).show() }
+            }
         }
     }
 
