@@ -939,6 +939,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginStart = dp(8) })
         content.addView(rotateRow)
         content.addView(label("LIGHT & COLOUR", 10f, accent).apply { setPadding(0, dp(10), 0, dp(2)) })
+        content.addView(controls)
         addAdjustment("Exposure", -20, 20, 0, { String.format(Locale.US, "%+.1f", it / 10f) }) { exposure = it / 10f }
         addAdjustment("Contrast", 50, 150, 100, { "${it}%" }) { contrast = it / 100f }
         addAdjustment("Saturation", 0, 200, 100, { "${it}%" }) { saturation = it / 100f }
