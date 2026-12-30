@@ -68,6 +68,7 @@ class MainActivity : Activity() {
     private lateinit var body: FrameLayout
     private lateinit var logView: TextView
     private lateinit var recButton: Button
+    private lateinit var connectButton: Button
     private lateinit var adapter: MediaAdapter
     private val config = linkedMapOf<String, String>()
     @Volatile private var recording = false
@@ -129,23 +130,54 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(8))
+            setPadding(dp(16), dp(12), dp(16), dp(8))
             setBackgroundColor(bg)
         }
-        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        head.addView(label("YI CONNECT", 21f).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD },
-            LinearLayout.LayoutParams(0, -2, 1f))
-        battery = label("--%", 13f, accent)
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        brand.addView(label("YI CONNECT", 21f).apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+        })
+        brand.addView(label("YOUR CAMERA, AT A GLANCE", 9f, muted).apply { letterSpacing = 0.08f })
+        head.addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
+        battery = label("--%", 12f, accent).apply {
+            background = rounded(panel, 14)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
         head.addView(battery)
         root.addView(head)
-        status = label("NOT CONNECTED • Join camera Wi-Fi", 11f, muted)
-        status.setPadding(0, dp(6), 0, dp(8))
-        root.addView(status)
 
-        preview = PlayerView(this).apply { useController = false; setBackgroundColor(Color.BLACK) }
-        root.addView(preview, LinearLayout.LayoutParams(-1, dp(205)))
-        root.addView(makeButton("CONNECT CAMERA  /  LIVE VIEW", accent, Color.BLACK).apply {
+        status = label("●  NOT CONNECTED  ·  JOIN YI 4K WI-FI", 10f, muted).apply {
+            background = rounded(panel, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        root.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        val previewFrame = FrameLayout(this).apply {
+            background = rounded(Color.BLACK, 18)
+            clipToOutline = true
+        }
+        preview = PlayerView(this).apply {
+            useController = false
+            setBackgroundColor(Color.BLACK)
+        }
+        previewFrame.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        connectButton = makeButton("CONNECT  ·  START LIVE VIEW", accent, Color.BLACK).apply {
+            textSize = 12f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
             setOnClickListener { connectCamera() }
+        }
+        val connectParams = FrameLayout.LayoutParams(-1, dp(48), Gravity.BOTTOM).apply {
+            setMargins(dp(12), 0, dp(12), dp(12))
+        }
+        previewFrame.addView(connectButton, connectParams)
+        root.addView(previewFrame, LinearLayout.LayoutParams(-1, dp(214)).apply {
+            topMargin = dp(10)
         })
 
         val tabs = LinearLayout(this).apply {
@@ -169,8 +201,11 @@ class MainActivity : Activity() {
         root.addView(tabs)
         body = FrameLayout(this)
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
-        logView = label("Camera log", 10f, muted)
-        logView.maxLines = 2
+        logView = label("Ready when your camera is connected.", 9f, muted).apply {
+            maxLines = 1
+            alpha = 0.75f
+            setPadding(dp(2), dp(4), dp(2), 0)
+        }
         root.addView(logView)
         adapter = MediaAdapter()
         setContentView(root)
@@ -327,14 +362,16 @@ class MainActivity : Activity() {
                 val ack = command(s, JSONObject().put("msg_id", 259).put("param", "none_force"), 259)
                 if (ack.optInt("rval", -1) != 0) error("Viewfinder rejected: " + ack)
                 cameraConnected = true
-                setStatus("CONNECTED • LIVE VIEW")
+                runOnUiThread { connectButton.visibility = View.GONE }
+                setStatus("●  CONNECTED  ·  LIVE VIEW")
                 log("Live view command accepted.")
                 runOnUiThread { startPreview() }
                 readSettings()
                 readBattery()
             } catch (e: Exception) {
                 log("Connection failed: " + e.message)
-                setStatus("CONNECTION FAILED")
+                runOnUiThread { connectButton.visibility = View.VISIBLE }
+                setStatus("●  CONNECTION FAILED  ·  TAP CONNECT TO RETRY")
             }
         }
     }
@@ -430,8 +467,8 @@ class MainActivity : Activity() {
         when (type) {
             "battery", "adapter" -> runOnUiThread { battery.text = param + "%" }
             "photo_taken" -> { log("Saved photo: " + pathUrl(param)); if (tab == "GALLERY") scanGallery() }
-            "vf_start" -> setStatus("CONNECTED • LIVE VIEW")
-            "vf_stop" -> setStatus("CAMERA CAPTURING…")
+            "vf_start" -> setStatus("●  CONNECTED  ·  LIVE VIEW")
+            "vf_stop" -> setStatus("●  CAMERA CAPTURING…")
         }
     }
 
@@ -573,7 +610,7 @@ class MainActivity : Activity() {
             player = ExoPlayer.Builder(this).build().also { p ->
                 p.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(state: Int) {
-                        if (state == Player.STATE_READY) setStatus("CONNECTED • LIVE VIEW")
+                        if (state == Player.STATE_READY) setStatus("●  CONNECTED  ·  LIVE VIEW")
                     }
                     override fun onPlayerError(error: PlaybackException) {
                         log("Stream error: " + error.errorCodeName + " " + error.message)
