@@ -630,26 +630,59 @@ class MainActivity : Activity() {
         } else {
             val image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
             box.addView(image, LinearLayout.LayoutParams(-1, dp(280)))
+            var previewDialog: AlertDialog? = null
+            val loading = ProgressDialog(this).apply {
+                setTitle("Loading preview")
+                setMessage("Fetching photo from the camera…")
+                setCancelable(false)
+                setButton(ProgressDialog.BUTTON_NEGATIVE, "Cancel") { d, _ ->
+                    image.dispose()
+                    previewDialog?.dismiss()
+                    d.dismiss()
+                }
+            }
             image.load(item.url, imageLoader) {
-                size(360, 260)
+                size(1200, 900)
                 precision(coil.size.Precision.INEXACT)
                 crossfade(false)
                 memoryCacheKey(item.url)
                 diskCachePolicy(CachePolicy.ENABLED)
+                listener(
+                    onStart = { loading.show() },
+                    onSuccess = { _, _ -> loading.dismiss() },
+                    onError = { _, result ->
+                        loading.dismiss()
+                        Toast.makeText(this@MainActivity, "Preview failed: " + (result.throwable.message ?: "camera unavailable"), Toast.LENGTH_LONG).show()
+                    }
+                )
             }
+            val builder = AlertDialog.Builder(this).setView(box)
+                .setPositiveButton("DOWNLOAD ORIGINAL", null).setNegativeButton("CLOSE", null)
+            if (!item.video) builder.setNeutralButton("EDIT FILTER", null)
+            val dialog = builder.create()
+            previewDialog = dialog
+            dialog.setOnShowListener {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                    download(item)
+                    Toast.makeText(this, "Original download started", Toast.LENGTH_SHORT).show()
+                }
+                if (!item.video) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                    loading.dismiss()
+                    dialog.dismiss()
+                    openPhotoEditor(item)
+                }
+            }
+            dialog.setOnDismissListener { loading.dismiss(); image.dispose(); mediaPlayer?.release() }
+            dialog.show()
+            return
         }
         val builder = AlertDialog.Builder(this).setView(box)
             .setPositiveButton("DOWNLOAD ORIGINAL", null).setNegativeButton("CLOSE", null)
-        if (!item.video) builder.setNeutralButton("EDIT FILTER", null)
         val dialog = builder.create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 download(item)
                 Toast.makeText(this, "Original download started", Toast.LENGTH_SHORT).show()
-            }
-            if (!item.video) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                dialog.dismiss()
-                openPhotoEditor(item)
             }
         }
         dialog.setOnDismissListener { mediaPlayer?.release() }
@@ -969,7 +1002,13 @@ class MainActivity : Activity() {
                 val poster = posters[item.url]
                 if (poster != null) holder.image.setImageBitmap(poster)
                 else { holder.image.setImageDrawable(null); holder.image.setBackgroundColor(Color.rgb(42, 52, 64)) }
-            } else holder.image.load(item.url) { crossfade(true) }
+            } else holder.image.load(item.url, imageLoader) {
+                size(360, 260)
+                precision(coil.size.Precision.INEXACT)
+                crossfade(false)
+                memoryCacheKey(item.url)
+                diskCachePolicy(CachePolicy.ENABLED)
+            }
             holder.root.setOnClickListener { openMedia(item) }
         }
 
