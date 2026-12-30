@@ -54,15 +54,8 @@ class MainActivity : Activity() {
     private val muted = Color.rgb(150, 163, 178)
     private val red = Color.rgb(175, 48, 57)
 
-    private val photoKeys = listOf("photo_size", "photo_quality", "meter_mode", "photo_stamp",
-        "photo_iso", "iso_min", "iso_max", "photo_wb", "white_balance", "wb", "ev", "ev_compensation", "shutter")
-    private val videoKeys = listOf("video_resolution", "video_quality", "video_standard", "video_stamp", "auto_low_light",
-        "video_iso", "iso", "iso_max", "video_wb", "white_balance", "wb", "ev", "ev_compensation",
-        "eis", "video_eis", "fov", "video_fov")
-    private val editable = listOf("video_resolution", "video_quality", "video_standard", "video_stamp",
-        "photo_size", "photo_quality", "photo_stamp", "meter_mode", "auto_low_light",
-        "video_rotate", "capture_mode", "timelapse_video", "timelapse_photo",
-        "precise_selftime", "burst_capture_number", "loop_record",\n        "photo_iso", "video_iso", "iso", "iso_min", "iso_max", "photo_wb", "video_wb",\n        "white_balance", "wb", "ev", "ev_compensation", "eis", "video_eis", "fov", "video_fov", "shutter")
+    // The camera configuration is the source of truth. No setting-key allowlist is used.
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -138,8 +131,8 @@ class MainActivity : Activity() {
         body.removeAllViews()
         preview.visibility = if (name == "PHOTO" || name == "VIDEO") View.VISIBLE else View.GONE
         when (name) {
-            "PHOTO" -> showMode("PHOTO", photoKeys)
-            "VIDEO" -> showMode("VIDEO", videoKeys)
+            "PHOTO" -> showMode("PHOTO")
+            "VIDEO" -> showMode("VIDEO")
             "GALLERY" -> showGallery()
             "SETTINGS" -> showSettings()
         }
@@ -154,21 +147,36 @@ class MainActivity : Activity() {
         return col
     }
 
-    private fun showMode(mode: String, keys: List<String>) {
+    private fun settingGroup(key: String): String {
+        val k = key.lowercase(Locale.US)
+        return when {
+            k.contains("photo") || k.contains("capture") || k.contains("burst") ||
+                k.contains("selftime") || k.contains("meter") -> "PHOTO"
+            k.contains("video") || k.contains("record") || k.contains("loop") ||
+                k.contains("timelapse") || k.contains("low_light") -> "VIDEO"
+            k.contains("iso") || k.contains("white_balance") || k == "wb" ||
+                k == "ev" || k.contains("exposure") || k.contains("shutter") -> "EXPOSURE"
+            k.contains("eis") || k.contains("stabil") || k.contains("fov") ||
+                k.contains("rotate") -> "IMAGE"
+            else -> "OTHER"
+        }
+    }
+
+    private fun showMode(mode: String) {
         val col = column()
         col.addView(label(if (mode == "PHOTO") "PHOTO MODE" else "VIDEO MODE", 17f))
-        col.addView(label("Live preview • Camera SD card storage", 11f, muted))
-        val modeKeys = (keys + config.keys.filter { key ->
-            val k = key.lowercase(Locale.US)
-            if (mode == "PHOTO") {
-                k.contains("iso") || k.contains("white_balance") || k == "wb" ||
-                    k == "ev" || k.contains("exposure") || k.contains("shutter")
-            } else {
-                k.contains("iso") || k.contains("white_balance") || k == "wb" ||
-                    k == "ev" || k.contains("exposure") || k.contains("eis") || k.contains("fov")
+        col.addView(label("Live preview • Settings are discovered from the connected camera", 11f, muted))
+        val groups = if (mode == "PHOTO") listOf("PHOTO", "EXPOSURE", "IMAGE", "OTHER")
+                     else listOf("VIDEO", "EXPOSURE", "IMAGE", "OTHER")
+        groups.forEach { group ->
+            val keys = config.keys.filter { settingGroup(it) == group }
+            if (keys.isNotEmpty()) {
+                col.addView(label(group + " SETTINGS", 12f, accent).apply {
+                    setPadding(dp(2), dp(10), 0, dp(5))
+                })
+                addSettingRows(col, keys)
             }
-        }).distinct().filter { config.containsKey(it) }
-        addSettingRows(col, modeKeys)
+        }
         if (mode == "PHOTO") {
             col.addView(makeButton("●   CAPTURE PHOTO", accent, Color.BLACK).apply {
                 textSize = 17f
@@ -210,9 +218,9 @@ class MainActivity : Activity() {
     private fun showSettings() {
         val col = column()
         col.addView(label("CAMERA SETTINGS", 17f))
-        col.addView(label("Values and available choices are read from the camera.", 11f, muted))
+        col.addView(label("All settings reported by the camera are listed below. Options are queried when you edit a setting.", 11f, muted))
         col.addView(makeButton("REFRESH SETTINGS", accent, Color.BLACK).apply { setOnClickListener { loadSettings() } })
-        (editable + config.keys).distinct().forEach { key ->
+        config.keys.forEach { key ->
             val value = config[key] ?: return@forEach
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
