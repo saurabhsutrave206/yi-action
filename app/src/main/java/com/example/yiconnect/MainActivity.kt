@@ -636,7 +636,7 @@ class MainActivity : Activity() {
                 setMessage("Fetching photo from the camera…")
                 setCancelable(false)
                 setButton(ProgressDialog.BUTTON_NEGATIVE, "Cancel") { d, _ ->
-                    image.dispose()
+                    image.load(null)
                     previewDialog?.dismiss()
                     d.dismiss()
                 }
@@ -672,7 +672,7 @@ class MainActivity : Activity() {
                     openPhotoEditor(item)
                 }
             }
-            dialog.setOnDismissListener { loading.dismiss(); image.dispose(); mediaPlayer?.release() }
+            dialog.setOnDismissListener { loading.dismiss(); image.load(null); mediaPlayer?.release() }
             dialog.show()
             return
         }
