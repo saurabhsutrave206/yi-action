@@ -1,31 +1,29 @@
-# YI Connect — Diagnostic APK 0.1
+# YI Connect
 
-A small Android diagnostic app for testing TCP reachability to an original YI 4K camera at `192.168.42.1:7878`.
+Android companion app for the original YI 4K (Z16) camera.
 
-## Important limitations
-- This is a diagnostic prototype, not the finished camera app.
-- The TCP test only checks whether the camera control port accepts a connection.
-- The token request is experimental. The YI protocol may require binary framing or a different message terminator; a timeout does not prove the camera is incompatible.
-- No recording, settings changes, or firmware modifications are performed.
-- The RTSP URL has not been verified for this camera/firmware.
+## Current features
+- Connect to the camera control service at 192.168.42.1:7878 and obtain a session token.
+- Start/stop the camera viewfinder and play the RTSP live feed using AndroidX Media3.
+- Trigger photo capture (camera command 769).
+- Start/stop video recording (camera commands 513/514).
+- Query battery percentage and SD-card free space.
+- Open the camera's HTTP root in an in-app media browser; file links can be downloaded to the Android Downloads folder.
 
-## Build using GitHub Actions
-1. Create a new empty GitHub repository, e.g. `yi-connect-android`.
-2. Extract this ZIP on your computer.
-3. Upload all extracted files and folders to the repository root, including `.github/workflows/android.yml`.
-4. Commit to the `main` branch.
-5. In GitHub, open Actions → Build Android APK → Run workflow.
-6. Wait for the successful run.
-7. Open that run and download the `yi-connect-diagnostic-apk` artifact.
-8. Extract the downloaded artifact ZIP. It contains `app-debug.apk`.
-9. Transfer `app-debug.apk` to the Pixel 9a and install it. Allow installation from the file manager/browser if Android asks.
+## Build
+GitHub Actions builds a debug APK on every push to main.
+Open Actions → Build YI Connect APK → latest successful run → Artifacts → yi-connect-apk.
 
-## Test
-1. Connect Pixel to the YI camera Wi-Fi and choose to stay connected without internet.
-2. Open YI Connect Diagnostic.
-3. Tap Test camera control connection and note the result.
-4. Only if that succeeds, tap Send token request (experimental).
-5. Share the complete diagnostic log. Do not share Wi-Fi passwords.
+## Use
+1. Power on the YI 4K and wait for its Wi-Fi to become available.
+2. Connect the Android phone to the camera Wi-Fi. If Android says there is no internet, choose to stay connected.
+3. Open YI Connect and tap CONNECT & LIVE VIEW.
+4. Use PHOTO / RECORD for capture. Use BATTERY / SD CARD to query camera status.
+5. MEDIA opens the camera's HTTP directory listing. Open DCIM and tap a media file to download it.
 
-## Build environment
-GitHub Actions uses JDK 17, Android Gradle Plugin 8.7.3, Kotlin 2.0.21 and Android SDK 35.
+## Protocol notes
+The camera control JSON protocol is reverse-engineered. The app uses the observed Z16 token response (msg_id 257), viewfinder commands (259/260), photo capture (769), video record (513/514), battery query (13), and free-space query (5). Camera firmware behavior can vary; inspect the in-app log if a command is rejected.
+The RTSP endpoint is taken from the token response; Media3 handles RTSP playback. Media3 RTSP supports H.264/AAC/AC3 and RTP over UDP or interleaved TCP: https://developer.android.com/media/media3/exoplayer/rtsp
+
+## Important
+This is a community-built, unofficial app. It does not flash firmware or modify camera firmware. Camera settings editing is not included yet; it will be added only after reading the exact settings schema returned by the user's firmware.
